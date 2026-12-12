@@ -1,0 +1,227 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hand Catch Game</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center;
+         background: #10202e; font-family: system-ui, Segoe UI, Arial, sans-serif; color: #fff; }
+  #wrap { position: relative; width: min(96vw, 720px); aspect-ratio: 3 / 2; }
+  canvas { width: 100%; height: 100%; border-radius: 12px; display: block; background: #6ec0f5; touch-action: none; }
+  #cam { position: absolute; right: 8px; bottom: 8px; width: 28%; border-radius: 8px; border: 2px solid #fff8;
+         transform: scaleX(-1); display: none; }
+  #overlay { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center;
+             justify-content: center; text-align: center; padding: 16px; gap: 10px;
+             background: rgba(10, 20, 30, .72); border-radius: 12px; }
+  #overlay h1 { margin: 0; font-size: clamp(1.4rem, 5vw, 2.2rem); }
+  #overlay p { margin: 0; max-width: 34em; font-size: clamp(.85rem, 2.4vw, 1rem); line-height: 1.4; opacity: .9; }
+  button { font: inherit; font-weight: 700; padding: 10px 22px; border: 0; border-radius: 999px;
+           background: #ffb300; color: #222; cursor: pointer; }
+  button.alt { background: #fff3; color: #fff; }
+  #row { display: flex; gap: 10px; flex-wrap: wrap; justify-content: center; }
+  #status { min-height: 1.2em; font-size: .85rem; color: #ffd36b; }
+  #mute { position: absolute; top: 8px; right: 8px; padding: 6px 12px; font-size: .8rem; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="game" width="720" height="480"></canvas>
+  <video id="cam" playsinline muted></video>
+  <button id="mute" class="alt" title="Mute / unmute (M)">Sound on</button>
+  <div id="overlay">
+    <h1 id="title">Hand Catch Game</h1>
+    <p id="msg">Move your hand left and right in front of your camera to move the basket.
+       Catch the fruits and avoid the bombs. Your video stays on your device and is never uploaded.</p>
+    <div id="row">
+      <button id="start">Start with camera</button>
+      <button id="mouse" class="alt">Play with mouse / touch</button>
+    </div>
+    <div id="status"></div>
+  </div>
+</div>
+
+<script type="module">
+import { HandLandmarker, FilesetResolver } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
+
+const W = 720, H = 480, LIVES = 3, BASKET_W = 130, BASKET_H = 22, R = 18, SIZE = 48;
+const FRUITS = ["apple", "orange", "lemon", "strawberry"];
+const EMOJI = { apple: "🍎", orange: "🍊", lemon: "🍋", strawberry: "🍓", bomb: "💣" };
+const $ = id => document.getElementById(id);
+const cv = $("game"), ctx = cv.getContext("2d"), video = $("cam");
+
+// ---------- sprites (optional: assets/*.png, falls back to emoji and shapes)
+const img = {};
+["apple", "orange", "lemon", "strawberry", "bomb", "basket", "background"].forEach(n => {
+  const i = new Image(); i.onload = () => img[n] = i; i.src = "assets/" + n + ".png";
+});
+
+// ---------- audio (synthesized, no files needed)
+let ac, master, muted = false;
+function initAudio() {
+  if (ac) return;
+  ac = new (window.AudioContext || window.webkitAudioContext)();
+  master = ac.createGain(); master.gain.value = muted ? 0 : 1; master.connect(ac.destination);
+}
+function tone(f, d, type = "square", v = .15, t = ac.currentTime) {
+  const o = ac.createOscillator(), g = ac.createGain();
+  o.type = type; o.frequency.value = f;
+  g.gain.setValueAtTime(v, t); g.gain.exponentialRampToValueAtTime(.001, t + d);
+  o.connect(g).connect(master); o.start(t); o.stop(t + d);
+}
+function noise(d, v) {
+  const n = ac.sampleRate * d, b = ac.createBuffer(1, n, ac.sampleRate), x = b.getChannelData(0);
+  for (let i = 0; i < n; i++) x[i] = (Math.random() * 2 - 1) * (1 - i / n) ** 2;
+  const s = ac.createBufferSource(), f = ac.createBiquadFilter(), g = ac.createGain();
+  f.type = "lowpass"; f.frequency.value = 900; g.gain.value = v; s.buffer = b;
+  s.connect(f).connect(g).connect(master); s.start();
+}
+const sfx = {
+  catch() { tone(988, .07); tone(1319, .18, "square", .15, ac.currentTime + .07); },
+  bomb() { noise(.7, .9); tone(90, .5, "sine", .5); },
+  over() { [392, 330, 262, 196].forEach((f, i) => tone(f, .3, "triangle", .25, ac.currentTime + i * .22)); }
+};
+const play = n => { if (ac && !muted) sfx[n](); };
+
+// chiptune loop: C - Am - F - G, scheduled a little ahead of time
+const CH = [[60, 64, 67, 48], [57, 60, 64, 45], [53, 57, 60, 41], [55, 59, 62, 43]];
+const PENT = [60, 62, 64, 67, 69, 72, 74, 76];
+const mf = m => 440 * 2 ** ((m - 69) / 12);
+let step = 0, nextT = 0, mIdx = 3, timer = null;
+function schedule() {
+  const e = 60 / 128 / 2;
+  while (nextT < ac.currentTime + .2) {
+    const bar = (step / 8 | 0), c = CH[(bar >> 1) % 4], k = step % 8;
+    tone(mf(c[[0, 1, 2, 1][k % 4]] + 12), e * .9, "square", .035, nextT);
+    if (k % 2 === 0 || k === 3 || k === 7) tone(mf(c[3] + (k % 4 === 3 ? 12 : 0)), e * .95, "triangle", .12, nextT);
+    if (Math.random() > .22) {
+      mIdx = Math.max(0, Math.min(PENT.length - 1, mIdx + [-1, 0, 1, 1, 2, -2][Math.random() * 6 | 0]));
+      tone(mf(PENT[mIdx]), e * .9, "square", .05, nextT);
+    }
+    if (k % 2 === 0) tone(110, .12, "sine", .25, nextT);
+    nextT += e; step++;
+  }
+}
+const startMusic = () => { stopMusic(); step = 0; nextT = ac.currentTime + .05; timer = setInterval(schedule, 40); };
+const stopMusic = () => { clearInterval(timer); timer = null; };
+
+// ---------- hand tracking
+let landmarker = null, useCamera = false, lastVideoT = -1, handSeen = false, targetX = W / 2;
+async function startCamera() {
+  $("status").textContent = "Loading hand tracking (first time takes a few seconds)...";
+  const files = await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm");
+  landmarker = await HandLandmarker.createFromOptions(files, {
+    baseOptions: { modelAssetPath: "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task", delegate: "GPU" },
+    runningMode: "VIDEO", numHands: 1
+  });
+  $("status").textContent = "Allow camera access when your browser asks...";
+  video.srcObject = await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480 }, audio: false });
+  await video.play();
+  video.style.display = "block"; useCamera = true;
+}
+function track() {
+  handSeen = false;
+  if (!useCamera || video.readyState < 2) return;
+  if (video.currentTime !== lastVideoT) {
+    lastVideoT = video.currentTime;
+    const r = landmarker.detectForVideo(video, performance.now());
+    if (r.landmarks && r.landmarks.length) { handSeen = true; targetX = (1 - r.landmarks[0][9].x) * W; }
+  } else handSeen = true;
+}
+// mouse / touch fallback
+cv.addEventListener("pointermove", e => {
+  if (useCamera) return;
+  const b = cv.getBoundingClientRect(); targetX = (e.clientX - b.left) / b.width * W;
+});
+
+// ---------- game
+let g = null, running = false, last = 0;
+const newGame = () => ({ score: 0, lives: LIVES, items: [], spawnT: 0, time: 0, bx: W / 2, over: false });
+function spawn() {
+  const bomb = Math.random() < Math.min(.15 + g.time / 200, .4);
+  g.items.push({ x: 40 + Math.random() * (W - 80), y: -30, bomb, f: FRUITS[Math.random() * 4 | 0],
+                 vy: (4 + Math.random() * 3 + Math.min(g.time / 15, 8)) * 30 });
+}
+function update(dt) {
+  if (g.over) return;
+  g.time += dt; g.spawnT += dt;
+  if (g.spawnT > Math.max(1.2 - g.time / 120, .45)) { g.spawnT = 0; spawn(); }
+  if (handSeen || !useCamera) g.bx += (targetX - g.bx) * Math.min(1, dt * 20);
+  const by = H - 60, L = g.bx - BASKET_W / 2, Rr = g.bx + BASKET_W / 2;
+  g.items = g.items.filter(it => {
+    it.y += it.vy * dt;
+    if (it.y + R >= by && it.y - R <= by + BASKET_H && it.x >= L && it.x <= Rr) {
+      if (it.bomb) { g.lives--; play("bomb"); } else { g.score++; play("catch"); }
+      return false;
+    }
+    return it.y - SIZE < H;
+  });
+  if (g.lives <= 0) { g.over = true; stopMusic(); play("over"); showOverlay("Game over", "Score: " + g.score + ". Play again?", "Play again"); }
+}
+function outlined(t, x, y, size, color) {
+  ctx.font = "bold " + size + "px system-ui, Arial"; ctx.lineWidth = 5; ctx.strokeStyle = "#1e1e1e";
+  ctx.strokeText(t, x, y); ctx.fillStyle = color; ctx.fillText(t, x, y);
+}
+function draw() {
+  if (img.background) ctx.drawImage(img.background, 0, 0, W, H);
+  else { const gr = ctx.createLinearGradient(0, 0, 0, H); gr.addColorStop(0, "#6ec0f5"); gr.addColorStop(1, "#c8ebff");
+         ctx.fillStyle = gr; ctx.fillRect(0, 0, W, H); ctx.fillStyle = "#5aa95a"; ctx.fillRect(0, H - 40, W, 40); }
+  ctx.textAlign = "center"; ctx.textBaseline = "middle";
+  for (const it of g.items) {
+    const n = it.bomb ? "bomb" : it.f;
+    if (img[n]) ctx.drawImage(img[n], it.x - SIZE / 2, it.y - SIZE / 2, SIZE, SIZE);
+    else { ctx.font = "40px serif"; ctx.fillText(EMOJI[n], it.x, it.y); }
+  }
+  const by = H - 60;
+  if (img.basket) ctx.drawImage(img.basket, g.bx - 75, by - 12, 150, 70);
+  else { ctx.fillStyle = "#b07638"; ctx.beginPath(); ctx.roundRect(g.bx - 70, by - 4, 140, 52, 8); ctx.fill(); }
+  ctx.textAlign = "left"; ctx.textBaseline = "alphabetic";
+  outlined("Score: " + g.score, 15, 36, 28, "#fff");
+  outlined("Lives: " + Math.max(g.lives, 0), 15, 68, 24, "#ff6b6b");
+  if (useCamera && !handSeen && !g.over) { ctx.textAlign = "center"; outlined("Show your hand to the camera", W / 2, 40, 24, "#ffe45c"); }
+}
+function loop(t) {
+  if (!running) return;
+  const dt = Math.min((t - last) / 1000, .05); last = t;
+  track(); update(dt); draw();
+  requestAnimationFrame(loop);
+}
+function begin() {
+  initAudio(); if (ac.state === "suspended") ac.resume();
+  g = newGame(); $("overlay").style.display = "none"; startMusic();
+  if (!running) { running = true; last = performance.now(); requestAnimationFrame(loop); }
+}
+function showOverlay(title, msg, btn) {
+  $("title").textContent = title; $("msg").textContent = msg; $("start").textContent = btn;
+  $("mouse").style.display = "none"; $("status").textContent = ""; $("overlay").style.display = "flex";
+}
+
+// ---------- buttons and keys
+$("start").onclick = async () => {
+  if (g && g.over) return begin();
+  $("start").disabled = true;
+  try { await startCamera(); begin(); }
+  catch (e) {
+    console.error(e);
+    $("status").textContent = "Could not start the camera (" + (e.name || "error") + "). You can still play with mouse or touch.";
+    $("start").disabled = false;
+  }
+};
+$("mouse").onclick = () => { useCamera = false; begin(); };
+function toggleMute() {
+  muted = !muted; $("mute").textContent = muted ? "Sound off" : "Sound on";
+  if (master) master.gain.value = muted ? 0 : 1;
+}
+$("mute").onclick = toggleMute;
+addEventListener("keydown", e => {
+  const k = e.key.toLowerCase();
+  if (k === "m") toggleMute();
+  if (k === "r" && g) begin();
+});
+draw0();
+function draw0() { g = null; ctx.fillStyle = "#6ec0f5"; ctx.fillRect(0, 0, W, H); }
+</script>
+</body>
+</html>
